@@ -93,6 +93,13 @@ whole house offline with him.
 
 Usage:
     python3 main.py [--dest PATH] [--self-test]
+
+Revision note (finisher hardening; the entry bytes are unchanged):
+    --self-test now also rejects leading/trailing whitespace and control
+    characters, and verifies the real CLI path end to end via subprocess:
+    it runs `python3 main.py --dest <tmp>` and compares the written bytes
+    and sha256 against ENTRY / EXPECTED_SHA256. The entry text itself was
+    not touched — same 107 characters, same sha256.
 """
 
 import argparse
@@ -129,8 +136,11 @@ def self_test() -> int:
     """Verify the entry exactly as the gate will see it.
 
     Checks: exact bytes and sha256, 1-280 characters, not whitespace-only,
-    single line, no trailing newline, deterministic (two writes identical),
-    and a read-back gate verification on the written file.
+    single line, no trailing newline, no leading/trailing whitespace and
+    no control characters, deterministic (two writes identical), a
+    read-back gate verification on the written file, and a subprocess run
+    of the real CLI path (`python3 main.py --dest <tmp>`) whose bytes and
+    sha256 must match ENTRY / EXPECTED_SHA256.
     """
     data = entry_bytes()
     text = data.decode("utf-8")
@@ -146,6 +156,10 @@ def self_test() -> int:
         problems.append("entry is not a single line")
     if text != text.rstrip("\n"):
         problems.append("entry has a trailing newline")
+    if text != text.strip():
+        problems.append("entry has leading or trailing whitespace")
+    if any(ord(c) < 0x20 for c in text):
+        problems.append("entry contains a control character")
 
     # Determinism + read-back gate: write twice to temp paths and compare.
     import tempfile
@@ -161,6 +175,23 @@ def self_test() -> int:
             problems.append("read-back bytes differ from entry bytes")
         if hashlib.sha256(read_back).hexdigest() != EXPECTED_SHA256:
             problems.append("read-back sha256 mismatch")
+
+        # CLI-path verification: run the real entrypoint as a subprocess
+        # and compare its output bytes and sha256 against ENTRY.
+        import subprocess
+
+        cli = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--dest",
+             str(Path(tmp) / "c" / "entry.txt")],
+            capture_output=True, text=True)
+        if cli.returncode != 0:
+            problems.append(f"CLI-path run failed: {cli.stderr.strip()}")
+        else:
+            cli_bytes = (Path(tmp) / "c" / "entry.txt").read_bytes()
+            if cli_bytes != data:
+                problems.append("CLI-path output bytes differ from entry bytes")
+            if hashlib.sha256(cli_bytes).hexdigest() != EXPECTED_SHA256:
+                problems.append("CLI-path output sha256 mismatch")
 
     print(f"entry: {text!r}")
     print(f"chars: {len(text)}  bytes: {len(data)}  sha256: {digest}")
